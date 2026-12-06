@@ -9,7 +9,7 @@ Das Fahrzeug sucht im Spielfeld Flaschen und schiebt sie mit zwei Blecharmen pfl
 | Fahrmotoren (Encoder) | SLOT2, SLOT3 | spiegelverkehrt eingebaut, `driveMotorB` bekommt das umgekehrte Vorzeichen |
 | Lenkmotor (Encoder, positionsgeregelt) | SLOT1 | Einschaltposition = Mitte (0°) |
 | Liniensensor | PORT_5 | S1 = links, S2 = rechts |
-| Ultraschallsensor | PORT_6 | fest nach vorne, liefert ohne Echo 400 |
+| Ultraschallsensor | PORT_6 | fest nach vorne, liefert ohne Echo 400 cm (Höchstwert) |
 | Blecharme | vorne | kein Motor, die Flasche wird geschoben |
 
 **Vor dem Start die Räder gerade ausrichten.** Die Lenkposition beim Einschalten gilt als Mittelstellung.
@@ -154,7 +154,7 @@ sequenceDiagram
 
 ## Flaschenjagd (`MODE_HUNT`)
 
-`huntBottle()` misst einmal pro Durchlauf. Der Sensor zeigt fest nach vorne. Ohne Echo, also bei nichts in Reichweite oder einer Flasche unter ca. 3 cm, liefert `distanceCm()` den Wert 400.
+`huntBottle()` misst einmal pro Durchlauf. Der Sensor zeigt fest nach vorne. Ohne Echo, also bei nichts in Reichweite oder einer Flasche unter ca. 3 cm, liefert `distanceCm()` den Höchstwert 400 cm. Im Diagramm steht dafür „kein Echo“.
 
 ```mermaid
 sequenceDiagram
@@ -173,7 +173,7 @@ sequenceDiagram
         H->>LK: steerStraight()
         H->>M: driveForward()
     else nichts in Sicht
-        US-->>H: 400
+        US-->>H: kein Echo, nichts im Messbereich
         Note over H,M: searchForBottle() mit threePointTurnUntilBottleSeen(2200, 2500), nach 5 erfolglosen Drehungen ×1,3
         H->>LK: voll links
         H->>M: rückwärts
