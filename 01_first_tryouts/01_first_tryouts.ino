@@ -38,6 +38,17 @@ const unsigned long BOTTLE_SCAN_INTERVAL_MS = 50;
 // Ab dieser Entfernung (cm) liegt die Flasche zwischen den Blecharmen -> Schieben beginnt.
 const float BOTTLE_CONTACT_CM = 7.0;
 
+// Unterhalb ca. 3 cm misst der Ultraschall nicht mehr (liefert dann 400 = "nichts"). War die Flasche
+// zuletzt näher als dieser Wert und ist dann "weg", ist sie zu nah für den Sensor -> Schieben beginnt.
+const float BOTTLE_CLOSE_CM = 15.0;
+
+// So viele Fehlmessungen in Folge (je LOOP_INTERVAL_MS), bis eine angefahrene Flasche als verloren
+// gilt. Einzelne Aussetzer (runde Flasche reflektiert schlecht) unterbrechen die Anfahrt so nicht.
+const uint8_t BOTTLE_LOST_READINGS = 5;
+
+// Ausrollzeit nach dem Anhalten in der Suchdrehung, bevor die Räder gerade gestellt werden.
+const unsigned long STOP_SETTLE_MS = 300;
+
 // Lenk-Geschwindigkeit in U/min für den Encoder-Motor
 const float STEERING_SPEED_RPM = 250;
 
@@ -83,9 +94,12 @@ enum Mode {
 
 Mode mode = MODE_FIND_BOUNDARY;
 
-// War im letzten Durchlauf eine Flasche in Sicht? Nötig, weil distanceCm() bei zu kleinem
-// Abstand (unterhalb der Mindest-Messdistanz) genau wie bei "nichts in Reichweite" 0 liefert.
+// Anfahrt auf eine erkannte Flasche läuft.
 bool trackingBottle = false;
+
+// Zuletzt gemessene Flaschen-Entfernung (cm) und Fehlmessungen in Folge während der Anfahrt.
+float lastBottleDistance = BOTTLE_DETECT_CM;
+uint8_t missedBottleReadings = 0;
 
 // Aktueller Soll-Lenkwinkel in Grad
 long steeringAngle = 0;
@@ -237,41 +251,68 @@ void backAwayFromLine(long steeringDeg) {
 
 // Der Sensor zeigt fest nach vorne und kann nicht zwischen links/rechts unterscheiden:
 //   - Flasche zwischen den Armen -> Schiebe-Modus
-//   - Flasche erkannt            -> geradeaus darauf zufahren
-//   - nichts in Sicht            -> Suchdrehung in eine neue Richtung
+//   - Flasche erkannt            -> geradeaus darauf zufahren (auch über einzelne Fehlmessungen hinweg)
+//   - nichts in Sicht            -> Suchdrehung, die bei einer erkannten Flasche sofort abbricht
+// Hinweis: distanceCm() liefert ohne Echo (nichts in Reichweite ODER zu nah) 400, nie 0.
 void huntBottle() {
   float distance = ultrasonic.distanceCm();
 
-  // distance == 0 heißt "nichts gemessen" oder "zu nah" - nur mit trackingBottle als "zu nah" gewertet.
-  bool bottleAtArms = (distance > 0 && distance < BOTTLE_CONTACT_CM) || (distance == 0 && trackingBottle);
+  if (isBottleDistance(distance)) {
+    lastBottleDistance = distance;
+    missedBottleReadings = 0;
+    countBottleHuntMoves = 0;
 
-  if (bottleAtArms) {
-    Serial.println("Flasche zwischen den Armen -> schiebe sie raus");
-    trackingBottle = false;
-    countBottleHuntMoves = 0;
-    mode = MODE_PUSH;
-  } else if (isBottleDistance(distance)) {
-    Serial.print("Flasche erkannt (");
-    Serial.print(distance);
-    Serial.println(" cm) -> fahre darauf zu");
+    if (distance < BOTTLE_CONTACT_CM) {
+      startPushing();
+      return;
+    }
+    if (!trackingBottle) Serial.println("Flasche erkannt -> fahre darauf zu");
     trackingBottle = true;
-    countBottleHuntMoves = 0;
+    Serial.print("Flasche: ");
+    Serial.print(distance);
+    Serial.println(" cm");
     steerStraight();
     driveForward();
-  } else {
-    Serial.println("Keine Flasche in Sicht -> Suchdrehung");
-    trackingBottle = false;
-    float factor = (countBottleHuntMoves > 4) ? 1.3 : 1.0;
-    countBottleHuntMoves += 1;
-
-    // Während der Drehung wird weiter gemessen: kommt eine Flasche in Sicht, bricht die Drehung
-    // sofort ab. Räder gerade stellen -> der nächste huntBottle()-Durchlauf fährt direkt darauf zu.
-    if (turnRight(SEARCH_TURN_BACKWARD_MS * factor, SEARCH_TURN_FORWARD_MS * factor, true)) {
-      Serial.println("Flasche während der Suchdrehung erkannt -> anhalten");
-      trackingBottle = true;
-      steerStraight();
-    }
+    return;
   }
+
+  if (trackingBottle) {
+    // Flasche war eben noch ganz nah -> jetzt unterhalb der Mindest-Messdistanz.
+    if (lastBottleDistance < BOTTLE_CLOSE_CM) {
+      startPushing();
+      return;
+    }
+    // Einzelne Fehlmessung: geradeaus weiterfahren statt sofort neu zu suchen.
+    missedBottleReadings++;
+    if (missedBottleReadings < BOTTLE_LOST_READINGS) {
+      steerStraight();
+      driveForward();
+      return;
+    }
+    Serial.println("Flasche verloren");
+    trackingBottle = false;
+  }
+
+  Serial.println("Keine Flasche in Sicht -> Suchdrehung");
+  float factor = (countBottleHuntMoves > 4) ? 1.3 : 1.0;
+  countBottleHuntMoves += 1;
+
+  if (turnRight(SEARCH_TURN_BACKWARD_MS * factor, SEARCH_TURN_FORWARD_MS * factor, true)) {
+    // Erst ausrollen lassen, dann Räder gerade stellen -> nächster Durchlauf fährt geradeaus darauf zu.
+    Serial.println("Flasche während der Suchdrehung erkannt -> anhalten");
+    delayWithMotorUpdate(STOP_SETTLE_MS);
+    steerStraight();
+    trackingBottle = true;
+    missedBottleReadings = 0;
+  }
+}
+
+void startPushing() {
+  Serial.println("Flasche zwischen den Armen -> schiebe sie raus");
+  trackingBottle = false;
+  missedBottleReadings = 0;
+  countBottleHuntMoves = 0;
+  mode = MODE_PUSH;
 }
 
 bool isBottleDistance(float distance) {
@@ -332,7 +373,9 @@ bool waitWhileDriving(unsigned long ms, bool scanForBottle) {
     updateMotors();
     if (millis() - lastScan >= BOTTLE_SCAN_INTERVAL_MS) {
       lastScan = millis();
-      if (isBottleDistance(ultrasonic.distanceCm())) {
+      float distance = ultrasonic.distanceCm();
+      if (isBottleDistance(distance)) {
+        lastBottleDistance = distance;
         stopDriveMotors();
         return true;
       }
