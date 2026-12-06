@@ -1,99 +1,92 @@
 #include "MeMegaPi.h"
 
+// Flaschenräumer: sucht im Spielfeld Flaschen und schiebt sie mit zwei Blecharmen
+// pflugartig über die Grenzlinie aus dem Feld.
+//
+// Ablauf (siehe loop()):
+//   MODE_FIND_BOUNDARY  geradeaus bis zur ersten frontalen Grenzlinie, dort wenden
+//   MODE_HUNT           Flasche suchen und anfahren, dabei die Grenzlinie meiden
+//   MODE_PUSH           Flasche geradeaus über die Grenzlinie schieben, dann wegdrehen
+
 // =====================================================================================
 //  Hardware
 // =====================================================================================
 
-// Fahr-Motoren an SLOT2 und SLOT3 (Encoder-Motoren). Sie sind spiegelverkehrt eingebaut,
-// deshalb bekommt driveMotorB in allen Fahr-Funktionen das umgekehrte Vorzeichen.
+// Fahrmotoren (Encoder) an SLOT2 und SLOT3. Sie sind spiegelverkehrt eingebaut,
+// deshalb bekommt driveMotorB immer das umgekehrte Vorzeichen (siehe driveAtSpeed()).
 MeEncoderOnBoard driveMotorA(SLOT2);
 MeEncoderOnBoard driveMotorB(SLOT3);
 
-// Lenk-Motor an SLOT1 (Encoder-Motor, positionsgeregelt)
+// Lenkmotor (Encoder, positionsgeregelt) an SLOT1
 MeEncoderOnBoard steeringMotor(SLOT1);
 
-// Linienfolger-Sensor (Sensor 1 = links, Sensor 2 = rechts)
+// Liniensensor: Sensor 1 = links, Sensor 2 = rechts
 MeLineFollower lineFinder(PORT_5);
 
-// Ultraschallsensor, fest nach vorne gerichtet (Flaschenerkennung)
+// Ultraschallsensor, fest nach vorne gerichtet. distanceCm() liefert ohne Echo
+// (nichts in Reichweite oder Objekt unter ca. 3 cm) den Wert 400.
 MeUltrasonicSensor ultrasonic(PORT_6);
 
-// Vorne sitzen zwei Blecharme (kein Greifer mehr): die Flasche wird zwischen ihnen
-// pflugartig vor dem Fahrzeug hergeschoben und so über die Grenzlinie aus dem Feld geräumt.
+// Lesbare Namen für die Rückgabewerte von lineFinder.readSensors()
+// (S1 = links, S2 = rechts, IN = Sensor über der schwarzen Linie).
+const uint8_t LINE_BOTH_SIDES = S1_IN_S2_IN;
+const uint8_t LINE_LEFT_ONLY = S1_IN_S2_OUT;
+const uint8_t LINE_RIGHT_ONLY = S1_OUT_S2_IN;
+const uint8_t LINE_NONE = S1_OUT_S2_OUT;
 
 // =====================================================================================
 //  Konstanten
 // =====================================================================================
 
-// Fahr-Geschwindigkeit in U/min (bezogen auf die Abtriebswelle nach dem Getriebe)
-const float DRIVE_SPEED_RPM = 15;
-
-// Bis zu dieser Entfernung (cm) wird ein Objekt vor dem Sensor als Flasche gewertet.
-const float BOTTLE_DETECT_CM = 35.0;
-
-// Messintervall des Ultraschalls während der Suchdrehung (die Drehung bricht ab, sobald eine Flasche
-// in Sicht kommt).
-const unsigned long BOTTLE_SCAN_INTERVAL_MS = 50;
-
-// Ab dieser Entfernung (cm) liegt die Flasche zwischen den Blecharmen -> Schieben beginnt.
-const float BOTTLE_CONTACT_CM = 7.0;
-
-// Lenk-Geschwindigkeit in U/min für den Encoder-Motor
-const float STEERING_SPEED_RPM = 250;
-
-// Lenkwinkel in Grad an der Lenkmotor-Welle (nicht Radwinkel). Positiv = links, negativ = rechts.
-const long STEERING_CORRECTION_DEG = 300;  // Korrektur an der Grenzlinie
-const long STEERING_MAX_ANGLE_DEG = 360;   // voller Einschlag
-
-
-// Max. Wartezeit auf das Erreichen eines Lenkwinkels (verhindert Festhängen bei blockierter Lenkung).
-const unsigned long STEERING_TIMEOUT_MS = 2000;
-
-// Pause pro loop()-Durchlauf, damit die zuletzt gesetzte Fahrt eine Weile wirkt.
+// Takt der Hauptschleife: so lange wirkt ein Fahrbefehl, bevor neu ausgewertet wird.
 const unsigned long LOOP_INTERVAL_MS = 200;
 
-// Zurücksetzen nach einseitigem Linienkontakt
-const unsigned long LINE_CORRECTION_BACKWARD_MS = 1250;
+// --- Fahren ---
+const float DRIVE_SPEED_RPM = 15;  // an der Abtriebswelle
 
-// Wendemanöver bei frontalem Linienkontakt (große Drehung nach rechts)
+// --- Lenkung (Grad an der Lenkmotor-Welle, nicht Radwinkel; positiv = links) ---
+const float STEERING_SPEED_RPM = 250;
+const long STEERING_CORRECTION_DEG = 300;        // Einschlag beim Zurücksetzen von der Linie
+const long STEERING_FULL_LOCK_DEG = 360;         // voller Einschlag
+const unsigned long STEERING_TIMEOUT_MS = 2000;  // falls die Lenkung ihr Ziel nie erreicht
+
+// --- Flaschenerkennung ---
+const float BOTTLE_DETECT_CM = 35.0;               // ab hier gilt ein Objekt als Flasche
+const float BOTTLE_CONTACT_CM = 7.0;               // Flasche liegt zwischen den Armen
+const unsigned long BOTTLE_SCAN_INTERVAL_MS = 50;  // Messtakt während der Suchdrehung
+
+// --- Manöver (Fahrdauern, am Fahrzeug kalibrieren) ---
+// Zurücksetzen, wenn nur ein Sensor die Linie sieht
+const unsigned long LINE_BACK_AWAY_MS = 1250;
+
+// Dreipunktwende, wenn beide Sensoren die Linie sehen
 const unsigned long BOUNDARY_TURN_BACKWARD_MS = 3500;
 const unsigned long BOUNDARY_TURN_FORWARD_MS = 3500;
 
-// Suchdrehung, wenn keine Flasche in Sicht ist
+// Dreipunktwende zum Suchen, wenn keine Flasche in Sicht ist
 const unsigned long SEARCH_TURN_BACKWARD_MS = 2200;
 const unsigned long SEARCH_TURN_FORWARD_MS = 2500;
+const unsigned int SEARCH_TURNS_BEFORE_WIDENING = 5;  // danach werden die Suchdrehungen größer
+const float SEARCH_TURN_WIDE_FACTOR = 1.3;
 
-// Nach dem Rausräumen: Flasche noch ein Stück über die Linie schieben, dann gerade
-// zurücksetzen (Arme lösen sich von der Flasche) und ca. 90° nach rechts drehen.
-// Alle drei Werte am echten Fahrzeug kalibrieren!
-const unsigned long PUSH_PAST_LINE_MS = 600;
-const unsigned long RETREAT_MS = 5200;
-const unsigned long TURN_90_BACKWARD_MS = 1500;
-const unsigned long TURN_90_FORWARD_MS = 1500;
+// Dreipunktwende nach dem Rausschieben (ca. 90° nach rechts)
+const unsigned long AFTER_PUSH_TURN_BACKWARD_MS = 5000;
+const unsigned long AFTER_PUSH_TURN_FORWARD_MS = 2000;
 
 // =====================================================================================
 //  Zustand
 // =====================================================================================
 
 enum Mode {
-  MODE_FIND_BOUNDARY,  // Start: geradeaus bis zur ersten (frontalen) Grenzlinie
-  MODE_HUNT,           // Flaschen suchen und anfahren, Grenzlinie wird gemieden
-  MODE_PUSH            // Flasche liegt zwischen den Armen -> bis über die Grenzlinie schieben
+  MODE_FIND_BOUNDARY,
+  MODE_HUNT,
+  MODE_PUSH
 };
 
 Mode mode = MODE_FIND_BOUNDARY;
 
-// War im letzten Durchlauf eine Flasche in Sicht? Nötig, weil distanceCm() bei zu kleinem
-// Abstand (unterhalb der Mindest-Messdistanz) genau wie bei "nichts in Reichweite" 0 liefert.
-bool trackingBottle = false;
-
-// Aktueller Soll-Lenkwinkel in Grad
-long steeringAngle = 0;
-
-// Anzahl erfolgloser Suchdrehungen in Folge; ab 5 wird weiter gedreht. Zurückgesetzt, sobald
-// eine Flasche in Sicht ist.
-unsigned int countBottleHuntMoves = 0;
-
+unsigned int failedSearchTurns = 0;  // Suchdrehungen ohne Fund in Folge
+long steeringAngle = 0;              // aktueller Soll-Lenkwinkel
 
 // =====================================================================================
 //  Encoder-Interrupts
@@ -127,9 +120,9 @@ void setup() {
   attachInterrupt(driveMotorB.getIntNum(), isr_process_driveEncoderB, RISING);
   attachInterrupt(steeringMotor.getIntNum(), isr_process_steeringEncoder, RISING);
 
-  // Standard-Encoder-Setup von Makeblock: PWM-Frequenz hochsetzen (leiserer, gleichmäßigerer Lauf).
-  // Timer1 -> Pin 12 (SLOT1, Lenkung), Timer2 -> Pin 9 (SLOT3, driveMotorB),
-  // Timer3 -> Pin 5 (SLOT4, unbenutzt). SLOT2 (driveMotorA) nutzt Timer4, der nicht umgestellt wird.
+  // Makeblock-Standard: höhere PWM-Frequenz für leiseren, gleichmäßigeren Lauf.
+  // Timer1 -> SLOT1 (Lenkung), Timer2 -> SLOT3 (driveMotorB), Timer3 -> SLOT4 (unbenutzt).
+  // SLOT2 (driveMotorA) hängt an Timer4, der unverändert bleibt.
   TCCR1A = _BV(WGM10);
   TCCR1B = _BV(CS11) | _BV(WGM12);
   TCCR2A = _BV(WGM21) | _BV(WGM20);
@@ -137,7 +130,7 @@ void setup() {
   TCCR3A = _BV(WGM30);
   TCCR3B = _BV(CS31) | _BV(WGM32);
 
-  // Fahr-Motoren (beide baugleich): 185 RPM, Ratio 1:46
+  // Fahrmotoren (baugleich): 185 RPM, Getriebe 1:46
   driveMotorA.setPulse(7);
   driveMotorA.setRatio(46);
   driveMotorA.setSpeedPid(0.18, 0, 0);
@@ -146,199 +139,215 @@ void setup() {
   driveMotorB.setRatio(46);
   driveMotorB.setSpeedPid(0.18, 0, 0);
 
-  // Lenkmotor: 86 RPM, Ratio 1:75
+  // Lenkmotor: 86 RPM, Getriebe 1:75
   steeringMotor.setPulse(7);
   steeringMotor.setRatio(75);
   steeringMotor.setPosPid(1.8, 0, 1.2);
   steeringMotor.setSpeedPid(0.18, 0, 0);
-  // Kleineres Deadband (Default 10°) -> Lenkung bremst erst kurz vor dem Ziel ab.
-  steeringMotor.setPosDeadBand(3);
+  steeringMotor.setPosDeadBand(3);  // Default 10°: kleiner = bremst erst kurz vor dem Ziel
 
-  // Die Position beim Einschalten gilt als Mittelstellung (0°) - Räder vor dem Start gerade ausrichten.
+  // Die Einschaltposition gilt als Mitte (0°): Räder vor dem Start gerade ausrichten.
   steerStraight();
 }
 
+// Ein Durchlauf = 200 ms warten (der letzte Fahrbefehl wirkt weiter), dann ein Schritt des
+// aktuellen Modus. Manöver (Dreipunktwende, Zurücksetzen, Lenken) laufen innerhalb dieses
+// Schritts am Stück durch und blockieren so lange; der Takt geht erst danach weiter. So wird
+// kein Manöver halb ausgeführt abgebrochen, z.B. mit vollem Einschlag mitten in der Wende.
+// Währenddessen wird der Liniensensor nicht gelesen.
 void loop() {
-  delayWithMotorUpdate(LOOP_INTERVAL_MS);
+  waitWithMotorUpdate(LOOP_INTERVAL_MS);
 
-  if (mode == MODE_PUSH) {
-    pushBottleOut();
+  switch (mode) {
+    case MODE_FIND_BOUNDARY: findBoundary();       break;
+    case MODE_HUNT:          huntBottle();         break;
+    case MODE_PUSH:          pushBottleOverLine(); break;
+  }
+}
+
+// =====================================================================================
+//  Modi
+// =====================================================================================
+
+// Start: geradeaus fahren, bis die Grenzlinie frontal erreicht ist
+// (avoidBoundaryLine() wendet dort und schaltet in MODE_HUNT).
+void findBoundary() {
+  if (avoidBoundaryLine()) return;
+
+  steerStraight();
+  driveForward();
+}
+
+// Flaschenjagd mit einer Ultraschall-Messung pro Durchlauf. Die Grenzlinie hat Vorrang.
+void huntBottle() {
+  if (avoidBoundaryLine()) return;
+
+  float distance = ultrasonic.distanceCm();
+
+  if (isBottleAtArms(distance)) {
+    Serial.println("Flasche zwischen den Armen -> schiebe sie raus");
+    failedSearchTurns = 0;
+    mode = MODE_PUSH;
+  } else if (isBottleInSight(distance)) {
+    Serial.print("Flasche erkannt (");
+    Serial.print(distance);
+    Serial.println(" cm) -> fahre darauf zu");
+    failedSearchTurns = 0;
+    steerStraight();
+    driveForward();
   } else {
-    patrolField();
+    searchForBottle();
   }
 }
 
-// =====================================================================================
-//  Motor-Regelung
-// =====================================================================================
-
-// Encoder-PID aller Motoren; muss regelmäßig laufen, sonst wird die PWM nicht aktualisiert.
-void updateMotors() {
-  driveMotorA.loop();
-  driveMotorB.loop();
-  steeringMotor.loop();
-}
-
-// Wie delay(), hält aber die Encoder-PID am Laufen.
-void delayWithMotorUpdate(unsigned long ms) {
-  unsigned long start = millis();
-  while (millis() - start < ms) {
-    updateMotors();
+// Flasche geradeaus schieben, bis ein Liniensensor die Grenzlinie sieht (hier wird die Linie
+// bewusst überfahren). Dann wegdrehen und weitersuchen.
+void pushBottleOverLine() {
+  if (lineFinder.readSensors() == LINE_NONE) {
+    steerStraight();
+    driveForward();
+    return;
   }
+
+  Serial.println("Grenzlinie erreicht -> Flasche rausgeräumt, drehe nach rechts");
+  // Ohne Flaschen-Scan: die rausgeschobene Flasche steht noch direkt vor dem Sensor.
+  threePointTurn(AFTER_PUSH_TURN_BACKWARD_MS, AFTER_PUSH_TURN_FORWARD_MS);
+  stopDriveMotors();
+  steerStraight();
+  mode = MODE_HUNT;
 }
 
 // =====================================================================================
 //  Verhalten
 // =====================================================================================
 
-// Die Linie ist die Spielfeldgrenze und wird gemieden. Ohne Linie in Sicht wird
-// (im Jagd-Modus) nach Flaschen gesucht, sonst geradeaus gefahren.
-void patrolField() {
+// Reagiert auf die Grenzlinie. Rückgabe true, wenn eine Linie gesehen und ausgewichen wurde.
+bool avoidBoundaryLine() {
   switch (lineFinder.readSensors()) {
-    case S1_IN_S2_IN:
-      // Frontal auf die Grenzlinie -> großes Wendemanöver, danach (weiter) Flaschenjagd.
-      Serial.println("Grenzlinie frontal -> Wendemanöver");
-      turnRight(BOUNDARY_TURN_BACKWARD_MS, BOUNDARY_TURN_FORWARD_MS, false);
+    case LINE_BOTH_SIDES:
+      Serial.println("Grenzlinie frontal -> Dreipunktwende");
+      threePointTurn(BOUNDARY_TURN_BACKWARD_MS, BOUNDARY_TURN_FORWARD_MS);
       mode = MODE_HUNT;
-      break;
+      return true;
 
-    case S1_IN_S2_OUT:
-      // Linie links: mit Links-Einschlag zurücksetzen schwenkt die Front nach rechts, weg von der Linie.
+    case LINE_LEFT_ONLY:
+      // Mit Links-Einschlag zurücksetzen schwenkt die Front nach rechts, weg von der Linie.
       Serial.println("Linie links -> nach rechts wegdrehen");
       backAwayFromLine(STEERING_CORRECTION_DEG);
-      break;
+      return true;
 
-    case S1_OUT_S2_IN:
-      // Linie rechts: spiegelbildlich.
+    case LINE_RIGHT_ONLY:
       Serial.println("Linie rechts -> nach links wegdrehen");
       backAwayFromLine(-STEERING_CORRECTION_DEG);
-      break;
+      return true;
 
-    case S1_OUT_S2_OUT:
-      if (mode == MODE_HUNT) {
-        huntBottle();
-      } else {
-        steerStraight();
-        driveForward();
-      }
-      break;
+    default:  // LINE_NONE
+      return false;
   }
 }
 
-// Mit Lenkeinschlag zurücksetzen und danach langsam geradeaus weiterfahren.
-void backAwayFromLine(long steeringDeg) {
-  steerTo(steeringDeg);
+// Mit Lenkeinschlag zurücksetzen, dann langsam geradeaus weiterfahren.
+void backAwayFromLine(long reverseSteeringDeg) {
+  steerTo(reverseSteeringDeg);
   driveBackward();
-  delayWithMotorUpdate(LINE_CORRECTION_BACKWARD_MS);
+  waitWithMotorUpdate(LINE_BACK_AWAY_MS);
   stopDriveMotors();
   steerStraight();
   driveForwardHalf();
 }
 
-// Der Sensor zeigt fest nach vorne und kann nicht zwischen links/rechts unterscheiden:
-//   - Flasche zwischen den Armen -> Schiebe-Modus
-//   - Flasche erkannt            -> geradeaus darauf zufahren
-//   - nichts in Sicht            -> Suchdrehung in eine neue Richtung
-void huntBottle() {
-  float distance = ultrasonic.distanceCm();
+// Dreipunktwende, die abbricht, sobald eine Flasche in Sicht kommt. Nach 5 erfolglosen
+// Suchdrehungen in Folge werden sie größer.
+void searchForBottle() {
+  Serial.println("Keine Flasche in Sicht -> Suchdrehung");
+  float factor = (failedSearchTurns >= SEARCH_TURNS_BEFORE_WIDENING) ? SEARCH_TURN_WIDE_FACTOR : 1.0;
+  failedSearchTurns++;
 
-  // distance == 0 heißt "nichts gemessen" oder "zu nah" - nur mit trackingBottle als "zu nah" gewertet.
-  bool bottleAtArms = (distance > 0 && distance < BOTTLE_CONTACT_CM) || (distance == 0 && trackingBottle);
-
-  if (bottleAtArms) {
-    Serial.println("Flasche zwischen den Armen -> schiebe sie raus");
-    trackingBottle = false;
-    countBottleHuntMoves = 0;
-    mode = MODE_PUSH;
-  } else if (isBottleDistance(distance)) {
-    Serial.print("Flasche erkannt (");
-    Serial.print(distance);
-    Serial.println(" cm) -> fahre darauf zu");
-    trackingBottle = true;
-    countBottleHuntMoves = 0;
+  if (threePointTurnUntilBottleSeen(SEARCH_TURN_BACKWARD_MS * factor, SEARCH_TURN_FORWARD_MS * factor)) {
+    // Fahrzeug steht; Räder gerade -> der nächste Durchlauf fährt direkt auf die Flasche zu.
+    Serial.println("Flasche während der Suchdrehung erkannt -> anhalten");
     steerStraight();
-    driveForward();
-  } else {
-    Serial.println("Keine Flasche in Sicht -> Suchdrehung");
-    trackingBottle = false;
-    float factor = (countBottleHuntMoves > 4) ? 1.3 : 1.0;
-    countBottleHuntMoves += 1;
-
-    // Während der Drehung wird weiter gemessen: kommt eine Flasche in Sicht, bricht die Drehung
-    // sofort ab. Räder gerade stellen -> der nächste huntBottle()-Durchlauf fährt direkt darauf zu.
-    if (turnRight(SEARCH_TURN_BACKWARD_MS * factor, SEARCH_TURN_FORWARD_MS * factor, true)) {
-      Serial.println("Flasche während der Suchdrehung erkannt -> anhalten");
-      trackingBottle = true;
-      steerStraight();
-    }
   }
 }
 
-bool isBottleDistance(float distance) {
+bool isBottleInSight(float distance) {
   return distance > 0 && distance < BOTTLE_DETECT_CM;
 }
 
-// Schiebt die Flasche geradeaus, bis ein Liniensensor die Grenzlinie meldet (die Linie wird
-// hier bewusst überfahren). Dann Flasche ganz rausschieben, zurücksetzen, ~90° nach rechts
-// drehen und weitere Flaschen suchen.
-void pushBottleOut() {
-  if (lineFinder.readSensors() == S1_OUT_S2_OUT) {
-    steerStraight();
-    driveForward();
-    return;
-  }
-
-  Serial.println("Grenzlinie erreicht -> Flasche rausgeräumt");
-  steerStraight();
-  // driveForward();
-  // delayWithMotorUpdate(PUSH_PAST_LINE_MS);
-
-  // driveBackward();
-  // delayWithMotorUpdate(RETREAT_MS);
-
-  Serial.println("Drehe ~90° nach rechts, suche nächste Flasche");
-  // Ohne Flaschen-Scan: die gerade rausgeschobene Flasche steht noch direkt vor dem Sensor.
-  turnRight(5000, 2000, false);
-  stopDriveMotors();
-  steerStraight();
-  mode = MODE_HUNT;
+bool isBottleAtArms(float distance) {
+  return isBottleInSight(distance) && distance < BOTTLE_CONTACT_CM;
 }
 
-// Dreipunktwende nach rechts: mit vollem Links-Einschlag zurücksetzen (Front schwenkt nach rechts),
-// dann mit vollem Rechts-Einschlag vorwärts. Die Fahrdauern bestimmen den Drehwinkel.
-// Mit scanForBottle bricht die Drehung ab, sobald eine Flasche in Sicht kommt (Rückgabe true,
-// Fahrzeug steht dann still).
-bool turnRight(unsigned long backwardMs, unsigned long forwardMs, bool scanForBottle) {
-  steerTo(STEERING_MAX_ANGLE_DEG);
+// =====================================================================================
+//  Dreipunktwende
+// =====================================================================================
+// Mit vollem Links-Einschlag zurücksetzen (die Front schwenkt nach rechts), dann mit vollem
+// Rechts-Einschlag vorwärts. Ergebnis: das Fahrzeug zeigt danach weiter nach rechts.
+// Die beiden Fahrdauern bestimmen, wie weit es sich dreht.
+
+void threePointTurn(unsigned long backwardMs, unsigned long forwardMs) {
+  startBackwardFullLeft();
+  waitWithMotorUpdate(backwardMs);
+
+  startForwardFullRight();
+  waitWithMotorUpdate(forwardMs);
+}
+
+// Wie threePointTurn(), misst dabei aber laufend mit dem Ultraschall. Kommt eine Flasche in
+// Sicht, hält das Fahrzeug sofort an. Rückgabe true, wenn eine Flasche gesehen wurde.
+bool threePointTurnUntilBottleSeen(unsigned long backwardMs, unsigned long forwardMs) {
+  startBackwardFullLeft();
+  if (waitUntilBottleSeen(backwardMs)) return true;
+
+  startForwardFullRight();
+  return waitUntilBottleSeen(forwardMs);
+}
+
+void startBackwardFullLeft() {
+  steerTo(STEERING_FULL_LOCK_DEG);
   driveBackward();
-  if (waitWhileDriving(backwardMs, scanForBottle)) return true;
-
-  steerTo(-STEERING_MAX_ANGLE_DEG);
-  driveForward();
-  return waitWhileDriving(forwardMs, scanForBottle);
 }
 
-// Wie delayWithMotorUpdate(); mit scanForBottle wird dabei regelmäßig gemessen und bei einer
-// erkannten Flasche sofort angehalten (Rückgabe true).
-bool waitWhileDriving(unsigned long ms, bool scanForBottle) {
-  if (!scanForBottle) {
-    delayWithMotorUpdate(ms);
-    return false;
-  }
+void startForwardFullRight() {
+  steerTo(-STEERING_FULL_LOCK_DEG);
+  driveForward();
+}
 
+// Wartet bis zu ms Millisekunden und misst dabei alle BOTTLE_SCAN_INTERVAL_MS.
+// Bei einer erkannten Flasche wird sofort angehalten und true zurückgegeben.
+bool waitUntilBottleSeen(unsigned long ms) {
   unsigned long start = millis();
   unsigned long lastScan = 0;
   while (millis() - start < ms) {
     updateMotors();
     if (millis() - lastScan >= BOTTLE_SCAN_INTERVAL_MS) {
       lastScan = millis();
-      if (isBottleDistance(ultrasonic.distanceCm())) {
+      if (isBottleInSight(ultrasonic.distanceCm())) {
         stopDriveMotors();
         return true;
       }
     }
   }
   return false;
+}
+
+// =====================================================================================
+//  Motor-Regelung
+// =====================================================================================
+
+// Encoder-PID aller Motoren. Muss regelmäßig laufen, sonst wird die PWM nicht nachgeführt.
+void updateMotors() {
+  driveMotorA.loop();
+  driveMotorB.loop();
+  steeringMotor.loop();
+}
+
+// Wie delay(), hält aber die Encoder-PID am Laufen. Die Motoren fahren dabei weiter.
+void waitWithMotorUpdate(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    updateMotors();
+  }
 }
 
 // =====================================================================================
@@ -353,12 +362,15 @@ void driveAtSpeed(float rpm) {
 void driveForward() {
   driveAtSpeed(DRIVE_SPEED_RPM);
 }
+
 void driveForwardHalf() {
   driveAtSpeed(DRIVE_SPEED_RPM / 2);
 }
+
 void driveBackward() {
   driveAtSpeed(-DRIVE_SPEED_RPM);
 }
+
 void stopDriveMotors() {
   driveAtSpeed(0);
 }
@@ -367,11 +379,11 @@ void stopDriveMotors() {
 //  Lenkung
 // =====================================================================================
 
-// Fährt die Lenkung auf einen absoluten Winkel und wartet, bis der Encoder ihn erreicht hat.
-// Gelenkt wird nur im Stand: die Fahr-Motoren werden angehalten und bleiben danach aus.
+// Lenkt auf einen absoluten Winkel und wartet, bis der Encoder ihn erreicht hat.
+// Gelenkt wird im Stand: die Fahrmotoren werden angehalten und bleiben aus.
 void steerTo(long angleDeg) {
   stopDriveMotors();
-  steeringAngle = constrain(angleDeg, -STEERING_MAX_ANGLE_DEG, STEERING_MAX_ANGLE_DEG);
+  steeringAngle = constrain(angleDeg, -STEERING_FULL_LOCK_DEG, STEERING_FULL_LOCK_DEG);
   steeringMotor.moveTo(steeringAngle, STEERING_SPEED_RPM);
   waitForSteering();
   Serial.print("Lenkung Soll: ");
@@ -380,14 +392,14 @@ void steerTo(long angleDeg) {
   Serial.println(steeringMotor.getCurPos());
 }
 
-// Lenkung auf Mittelstellung, ohne die Fahr-Motoren anzuhalten (Lenken während der Fahrt).
+// Lenkung auf Mitte, ohne die Fahrmotoren anzuhalten (geht auch während der Fahrt).
 void steerStraight() {
   steeringAngle = 0;
   steeringMotor.moveTo(0, STEERING_SPEED_RPM);
   waitForSteering();
 }
 
-// Blockiert, bis der Zielwinkel erreicht ist (oder STEERING_TIMEOUT_MS abgelaufen ist).
+// Blockiert, bis der Zielwinkel erreicht ist oder STEERING_TIMEOUT_MS abläuft.
 void waitForSteering() {
   unsigned long start = millis();
   while (!steeringMotor.isTarPosReached() && millis() - start < STEERING_TIMEOUT_MS) {
